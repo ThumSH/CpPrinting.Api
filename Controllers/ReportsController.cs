@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Authorization;
@@ -34,7 +35,7 @@ namespace CpPrinting.Api.Controllers
 
             var options = new ReportFilterOptionsDto
             {
-                Sections = new List<string> { "Overview", "Development", "Stores", "QC", "Gatepass", "Worker", "Users" },
+                Sections = new List<string> { "Overview", "Admin", "Development", "Stores", "QC", "Gatepass", "Worker", "Accounts", "Users" },
                 Roles = RolesForSection(resolvedSection),
                 Statuses = StatusesForSection(resolvedSection),
                 TimeSlots = WorkerTimeSlots()
@@ -47,6 +48,30 @@ namespace CpPrinting.Api.Controllers
 
             switch (resolvedSection)
             {
+
+                case "Admin":
+                {
+                    var styles = await _context.SampleStyles
+                        .AsNoTracking()
+                        .Where(s =>
+                            !string.IsNullOrEmpty(s.AdminActionAt) &&
+                            string.Compare(s.AdminActionAt, range.From) >= 0 &&
+                            string.Compare(s.AdminActionAt, toEnd) <= 0)
+                        .ToListAsync();
+
+                    options.Styles = Distinct(styles.Select(s => s.StyleNo));
+                    options.Customers = Distinct(styles.Select(s => s.Customer));
+                    options.Schedules = new List<string>();
+                    options.Employees = Distinct(
+                        styles.Select(s => s.AdminActionBy)
+                            .Concat(
+                                logs.Where(l => Same(l.UserRole, "Admin"))
+                                    .Select(l => l.UserName)
+                            )
+                    );
+                    break;
+                }
+
                 case "Development":
                 {
                     var rows = await _context.SampleStyles.AsNoTracking()
@@ -103,6 +128,32 @@ namespace CpPrinting.Api.Controllers
                     options.Employees = Distinct(rows.SelectMany(d => new[] { d.WorkerName, d.CompletedBy }).Concat(logs.Where(l => Same(l.UserRole, "Worker")).Select(l => l.UserName)));
                     break;
                 }
+                case "Accounts":
+                {
+                    var invoices = await _context.TaxInvoices
+                        .AsNoTracking()
+                        .Where(i => !string.IsNullOrEmpty(i.InvoiceDate)
+                            && string.Compare(i.InvoiceDate, range.From) >= 0
+                            && string.Compare(i.InvoiceDate, range.To) <= 0)
+                        .ToListAsync();
+
+                    var reconciliations = await _context.ReconciliationReports
+                        .AsNoTracking()
+                        .Where(r => !string.IsNullOrEmpty(r.ReportDate)
+                            && string.Compare(r.ReportDate, range.From) >= 0
+                            && string.Compare(r.ReportDate, range.To) <= 0)
+                        .ToListAsync();
+
+                    options.Styles = Distinct(reconciliations.Select(r => r.StyleNo));
+                    options.Customers = Distinct(invoices.Select(i => i.PurchaserName).Concat(reconciliations.Select(r => r.CustomerName)));
+                    options.Schedules = Distinct(reconciliations.Select(r => r.ScheduleNo));
+                    options.Employees = Distinct(
+                        logs.Where(l => Same(l.UserRole, "Accounts") || Same(l.Entity, "TaxInvoice") || Same(l.Entity, "Customer") || Same(l.Entity, "ReconciliationReport"))
+                            .Select(l => l.UserName)
+                            .Concat(invoices.Select(i => i.CreatedBy)));
+                    break;
+                }
+
                 default:
                 {
                     options.Styles = new List<string>();
@@ -186,11 +237,13 @@ namespace CpPrinting.Api.Controllers
 
             var report = resolvedSection switch
             {
+                "Admin"       => await BuildAdminReport(filter),
                 "Development" => await BuildDevelopmentReport(filter),
                 "Stores"      => await BuildStoresReport(filter),
                 "QC"          => await BuildQcReport(filter),
                 "Gatepass"    => await BuildGatepassReport(filter),
                 "Worker"      => await BuildWorkerReport(filter),
+                "Accounts"    => await BuildAccountsReport(filter),
                 _             => null
             };
 
@@ -281,6 +334,269 @@ namespace CpPrinting.Api.Controllers
             }).ToList();
 
             return Ok(rows);
+        }
+
+
+        private async Task<SectionReportDto> BuildAdminReport(ReportQueryFilter filter)
+        {
+            var toEnd = ToEndOfDay(filter.DateTo);
+
+            var decisionStyles = await _context.SampleStyles
+                .AsNoTracking()
+                .Where(s =>
+                    !string.IsNullOrEmpty(s.AdminActionAt) &&
+                    string.Compare(s.AdminActionAt, filter.DateFrom) >= 0 &&
+                    string.Compare(s.AdminActionAt, toEnd) <= 0)
+                .ToListAsync();
+
+            var adminLogs = await _context.ActivityLogs
+                .AsNoTracking()
+                .Where(l =>
+                    l.UserRole == "Admin" &&
+                    !string.IsNullOrEmpty(l.Timestamp) &&
+                    string.Compare(l.Timestamp, filter.DateFrom) >= 0 &&
+                    string.Compare(l.Timestamp, toEnd) <= 0)
+                .ToListAsync();
+
+            // Authentication rows are useful in the Users report/session report,
+            // but they are not "work" for the Admin work-history report.
+            var workLogs = adminLogs
+                .Where(l => !Same(l.Entity, "Auth") &&
+                            !Same(l.Action, "Login") &&
+                            !Same(l.Action, "Logout"))
+                .ToList();
+
+            if (!string.IsNullOrWhiteSpace(filter.Employee))
+            {
+                decisionStyles = decisionStyles
+                    .Where(s => Match(filter.Employee, s.AdminActionBy))
+                    .ToList();
+
+                workLogs = workLogs
+                    .Where(l => Match(filter.Employee, l.UserName))
+                    .ToList();
+            }
+
+            if (!string.IsNullOrWhiteSpace(filter.StyleNo))
+            {
+                decisionStyles = decisionStyles
+                    .Where(s => Match(filter.StyleNo, s.StyleNo))
+                    .ToList();
+
+                // Generic admin actions do not carry style metadata consistently.
+                workLogs = workLogs
+                    .Where(l => Same(l.Entity, "Approval"))
+                    .ToList();
+            }
+
+            if (!string.IsNullOrWhiteSpace(filter.Customer))
+            {
+                decisionStyles = decisionStyles
+                    .Where(s => Match(filter.Customer, s.Customer))
+                    .ToList();
+
+                // Keep only approval logs when customer filtering is applied.
+                // Style/customer details come from SampleStyle rows.
+                workLogs = workLogs
+                    .Where(l => Same(l.Entity, "Approval"))
+                    .ToList();
+            }
+
+            var approved = decisionStyles.Count(s => Same(s.AdminStatus, "Approved"));
+            var rejected = decisionStyles.Count(s => Same(s.AdminStatus, "Rejected"));
+            var pendingDecisions = decisionStyles.Count(s => Same(s.AdminStatus, "Pending"));
+
+            var awaitingReview = await _context.SampleStyles
+                .AsNoTracking()
+                .CountAsync(s =>
+                    s.SubmittedToAdmin &&
+                    s.AdminStatus == "Pending" &&
+                    !string.IsNullOrEmpty(s.SubmittedAt) &&
+                    string.Compare(s.SubmittedAt, filter.DateFrom) >= 0 &&
+                    string.Compare(s.SubmittedAt, toEnd) <= 0);
+
+            var userManagementActions = workLogs.Count(l => Same(l.Entity, "User"));
+
+            // Approval is excluded here because approval decisions already have a richer
+            // SampleStyle row below. This avoids showing the same admin decision twice.
+            var nonApprovalLogs = workLogs
+                .Where(l => !Same(l.Entity, "Approval"))
+                .ToList();
+
+            var otherAdminActions = nonApprovalLogs.Count(l => !Same(l.Entity, "User"));
+
+            var decisionRows = decisionStyles.Select(s =>
+                Row(new Dictionary<string, object>
+                {
+                    ["date"] = s.AdminActionAt ?? string.Empty,
+                    ["admin"] = s.AdminActionBy ?? string.Empty,
+                    ["workType"] = "Approval Decision",
+                    ["action"] = s.AdminStatus ?? string.Empty,
+                    ["styleNo"] = s.StyleNo ?? string.Empty,
+                    ["customer"] = s.Customer ?? string.Empty,
+                    ["season"] = s.Season ?? string.Empty,
+                    ["component"] = s.Component ?? string.Empty,
+                    ["status"] = s.AdminStatus ?? string.Empty,
+                    ["remarks"] = s.AdminRemarks ?? string.Empty,
+                    ["bulkQty"] = ParseInt(s.BulkQty),
+                    ["entity"] = "Approval",
+                    ["reference"] = s.Id
+                })
+            );
+
+            var genericRows = nonApprovalLogs.Select(l =>
+                Row(new Dictionary<string, object>
+                {
+                    ["date"] = l.Timestamp ?? string.Empty,
+                    ["admin"] = l.UserName ?? string.Empty,
+                    ["workType"] = Same(l.Entity, "User")
+                        ? "User Management"
+                        : FriendlyAdminEntity(l.Entity),
+                    ["action"] = l.Action ?? string.Empty,
+                    ["styleNo"] = string.Empty,
+                    ["customer"] = string.Empty,
+                    ["season"] = string.Empty,
+                    ["component"] = string.Empty,
+                    ["status"] = l.Action ?? string.Empty,
+                    ["remarks"] = l.Description ?? string.Empty,
+                    ["bulkQty"] = 0,
+                    ["entity"] = l.Entity ?? string.Empty,
+                    ["reference"] = l.EntityId ?? string.Empty
+                })
+            );
+
+            var allRows = decisionRows
+                .Concat(genericRows)
+                .OrderByDescending(r => Convert.ToString(r["date"]))
+                .ToList();
+
+            if (!string.IsNullOrWhiteSpace(filter.Status))
+            {
+                allRows = allRows
+                    .Where(r =>
+                        Match(filter.Status, Convert.ToString(r["status"])) ||
+                        Match(filter.Status, Convert.ToString(r["workType"])))
+                    .ToList();
+            }
+
+            var employeeNames = decisionStyles
+                .Select(s => s.AdminActionBy)
+                .Concat(nonApprovalLogs.Select(l => l.UserName))
+                .Where(v => !string.IsNullOrWhiteSpace(v))
+                .Select(v => v!.Trim())
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            var employeeRows = employeeNames.Select(name =>
+            {
+                var decisions = decisionStyles
+                    .Where(s => Same(s.AdminActionBy, name))
+                    .ToList();
+
+                var logs = nonApprovalLogs
+                    .Where(l => Same(l.UserName, name))
+                    .ToList();
+
+                var handled = decisions.Count + logs.Count;
+                var completedDecisions = decisions.Count(s =>
+                    Same(s.AdminStatus, "Approved") ||
+                    Same(s.AdminStatus, "Rejected"));
+
+                return new EmployeePerformanceDto
+                {
+                    EmployeeName = name,
+                    Role = "Admin",
+                    Department = "Admin",
+                    RecordCount = handled,
+                    OutputQty = handled,
+                    CompletedQty = completedDecisions + logs.Count,
+                    PendingQty = decisions.Count(s => Same(s.AdminStatus, "Pending")),
+                    QualityQty = decisions.Count(s => Same(s.AdminStatus, "Approved")),
+                    DefectQty = 0,
+                    Score = WeightedScore(
+                        Percent(completedDecisions + logs.Count, Math.Max(1, handled)),
+                        100,
+                        Percent(handled, Math.Max(1, decisionStyles.Count + nonApprovalLogs.Count))
+                    ),
+                    Basis = "Admin approval decisions plus administrative actions such as user management."
+                };
+            }).ToList();
+
+            return SectionReport(
+                "Admin",
+                "Admin Performance Report",
+                "Admin approval decisions and administrative work history for the selected period.",
+                new List<MetricCardDto>
+                {
+                    Metric("Approval decisions", decisionStyles.Count, "Admin decisions recorded in period"),
+                    Metric("Approved", approved, "Styles approved by Admin"),
+                    Metric("Rejected", rejected, "Styles rejected by Admin"),
+                    Metric("Awaiting review", awaitingReview, "Submitted styles still pending Admin review"),
+                    Metric("User management", userManagementActions, "User create/update/delete/password actions"),
+                    Metric("Other admin actions", otherAdminActions, "Other non-login Admin activity")
+                },
+                new List<ReportChartDto>
+                {
+                    LineChart(
+                        "admin-trend",
+                        "Admin work trend",
+                        "Daily approved, rejected and other administrative actions.",
+                        BuildAdminTrend(
+                            decisionStyles,
+                            nonApprovalLogs,
+                            filter.DateFrom,
+                            filter.DateTo
+                        )
+                    ),
+                    PieChart(
+                        "admin-decision-split",
+                        "Admin approval decision split",
+                        "Approved, rejected and pending decisions taken by Admin.",
+                        new[]
+                        {
+                            Point("Approved", approved),
+                            Point("Rejected", rejected),
+                            Point("Pending", pendingDecisions)
+                        }
+                    ),
+                    BarChart(
+                        "admin-activity-modules",
+                        "Admin activity by module",
+                        "Administrative actions grouped by module/entity.",
+                        nonApprovalLogs
+                            .GroupBy(l => FriendlyAdminEntity(l.Entity))
+                            .Select(g => Point(g.Key, g.Count()))
+                            .OrderByDescending(p => p.Value)
+                            .Take(10)
+                    )
+                },
+                employeeRows,
+                new List<ReportColumnDto>
+                {
+                    Col("date", "Date / Time"),
+                    Col("admin", "Admin"),
+                    Col("workType", "Work Type"),
+                    Col("action", "Action"),
+                    Col("styleNo", "Style No"),
+                    Col("customer", "Customer"),
+                    Col("season", "Season"),
+                    Col("component", "Component"),
+                    Col("status", "Status"),
+                    Col("remarks", "Remarks / Details"),
+                    Col("bulkQty", "Bulk Qty", "number"),
+                    Col("entity", "Module"),
+                    Col("reference", "Reference")
+                },
+                allRows,
+                filter.Page,
+                filter.PageSize,
+                new List<string>
+                {
+                    "Approval/rejection counts use SampleStyle AdminActionAt/AdminActionBy so the responsible Admin is preserved.",
+                    "User-management and other administrative work uses ActivityLog entries recorded under the Admin role.",
+                    "Login/logout activity is intentionally excluded from Admin work totals because session activity is shown separately."
+                }
+            );
         }
 
         private async Task<SectionReportDto> BuildDevelopmentReport(ReportQueryFilter filter)
@@ -779,6 +1095,162 @@ namespace CpPrinting.Api.Controllers
                 });
         }
 
+        private async Task<SectionReportDto> BuildAccountsReport(ReportQueryFilter filter)
+        {
+            var toEnd = ToEndOfDay(filter.DateTo);
+
+            var invoices = await _context.TaxInvoices
+                .AsNoTracking()
+                .Where(i => !string.IsNullOrEmpty(i.InvoiceDate) && string.Compare(i.InvoiceDate, filter.DateFrom) >= 0 && string.Compare(i.InvoiceDate, filter.DateTo) <= 0)
+                .ToListAsync();
+
+            var reconciliations = await _context.ReconciliationReports
+                .AsNoTracking()
+                .Where(r => !string.IsNullOrEmpty(r.ReportDate) && string.Compare(r.ReportDate, filter.DateFrom) >= 0 && string.Compare(r.ReportDate, filter.DateTo) <= 0)
+                .ToListAsync();
+
+            var customerFrom = DateTime.TryParse(filter.DateFrom, out var cf) ? cf.Date : DateTime.MinValue;
+            var customerTo = DateTime.TryParse(filter.DateTo, out var ct) ? ct.Date.AddDays(1).AddTicks(-1) : DateTime.MaxValue;
+            var customers = await _context.Customers.AsNoTracking()
+                .Where(c => c.CreatedAt >= customerFrom && c.CreatedAt <= customerTo)
+                .ToListAsync();
+
+            var logs = await _context.ActivityLogs.AsNoTracking()
+                .Where(l => !string.IsNullOrEmpty(l.Timestamp) && string.Compare(l.Timestamp, filter.DateFrom) >= 0 && string.Compare(l.Timestamp, toEnd) <= 0)
+                .ToListAsync();
+
+            logs = logs
+                .Where(l => Same(l.UserRole, "Accounts") || Same(l.Entity, "TaxInvoice") || Same(l.Entity, "Customer") || Same(l.Entity, "ReconciliationReport"))
+                .ToList();
+
+            if (!string.IsNullOrWhiteSpace(filter.Employee))
+            {
+                invoices = invoices.Where(i => Match(filter.Employee, i.CreatedBy)).ToList();
+                var employeeLogs = logs.Where(l => Match(filter.Employee, l.UserName)).ToList();
+                var loggedEntityIds = employeeLogs.Where(l => !string.IsNullOrWhiteSpace(l.EntityId)).Select(l => l.EntityId).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                reconciliations = reconciliations.Where(r => loggedEntityIds.Contains(r.Id)).ToList();
+                customers = customers.Where(c => Match(filter.Employee, c.CreatedBy) || loggedEntityIds.Contains(c.Id)).ToList();
+                logs = employeeLogs;
+            }
+
+            if (!string.IsNullOrWhiteSpace(filter.StyleNo))
+            {
+                reconciliations = reconciliations.Where(r => Match(filter.StyleNo, r.StyleNo)).ToList();
+                invoices = new List<TaxInvoice>();
+                customers = new List<Customer>();
+            }
+
+            if (!string.IsNullOrWhiteSpace(filter.Customer))
+            {
+                invoices = invoices.Where(i => Match(filter.Customer, i.PurchaserName)).ToList();
+                reconciliations = reconciliations.Where(r => Match(filter.Customer, r.CustomerName)).ToList();
+                customers = customers.Where(c => Match(filter.Customer, c.CustomerName)).ToList();
+            }
+
+            if (!string.IsNullOrWhiteSpace(filter.ScheduleNo))
+            {
+                reconciliations = reconciliations.Where(r => Match(filter.ScheduleNo, r.ScheduleNo)).ToList();
+                invoices = new List<TaxInvoice>();
+                customers = new List<Customer>();
+            }
+
+            if (!string.IsNullOrWhiteSpace(filter.Status))
+            {
+                if (!Same(filter.Status, "Tax Invoice")) invoices = new List<TaxInvoice>();
+                if (!Same(filter.Status, "Reconciliation")) reconciliations = new List<ReconciliationReportRecord>();
+                if (!Same(filter.Status, "Customer")) customers = new List<Customer>();
+            }
+
+            var invoiceRows = invoices.Select(i =>
+            {
+                var latestLog = logs.Where(l => Same(l.Entity, "TaxInvoice") && l.EntityId == i.Id).OrderByDescending(l => l.Timestamp).FirstOrDefault();
+                return Row(new Dictionary<string, object>
+                {
+                    ["date"] = i.InvoiceDate ?? string.Empty, ["workType"] = "Tax Invoice", ["reference"] = i.InvoiceNumber ?? string.Empty,
+                    ["customer"] = i.PurchaserName ?? string.Empty, ["styleNo"] = string.Empty, ["component"] = string.Empty, ["scheduleNo"] = string.Empty,
+                    ["amount"] = ParseReportMoney(i.TotalAmountIncludingVat), ["vat"] = ParseReportMoney(i.VatAmount), ["receivedQty"] = 0, ["sentQty"] = 0, ["goodQty"] = 0,
+                    ["handledBy"] = !string.IsNullOrWhiteSpace(i.CreatedBy) ? i.CreatedBy : latestLog?.UserName ?? string.Empty, ["lastAction"] = latestLog?.Action ?? "Create"
+                });
+            });
+
+            var reconciliationRows = reconciliations.Select(r =>
+            {
+                var latestLog = logs.Where(l => Same(l.Entity, "ReconciliationReport") && l.EntityId == r.Id).OrderByDescending(l => l.Timestamp).FirstOrDefault();
+                return Row(new Dictionary<string, object>
+                {
+                    ["date"] = r.ReportDate ?? string.Empty, ["workType"] = "Reconciliation", ["reference"] = !string.IsNullOrWhiteSpace(r.InvoiceNo) ? r.InvoiceNo : r.Id,
+                    ["customer"] = r.CustomerName ?? string.Empty, ["styleNo"] = r.StyleNo ?? string.Empty, ["component"] = r.Component ?? string.Empty, ["scheduleNo"] = r.ScheduleNo ?? string.Empty,
+                    ["amount"] = 0, ["vat"] = 0, ["receivedQty"] = r.ReceivedQty, ["sentQty"] = r.SentTotal, ["goodQty"] = r.GoodQtyTotal,
+                    ["handledBy"] = latestLog?.UserName ?? string.Empty, ["lastAction"] = latestLog?.Action ?? "Saved"
+                });
+            });
+
+            var customerRows = customers.Select(c =>
+            {
+                var latestLog = logs.Where(l => Same(l.Entity, "Customer") && l.EntityId == c.Id).OrderByDescending(l => l.Timestamp).FirstOrDefault();
+                return Row(new Dictionary<string, object>
+                {
+                    ["date"] = c.CreatedAt.ToString("yyyy-MM-dd"), ["workType"] = "Customer", ["reference"] = c.CustomerCode ?? string.Empty,
+                    ["customer"] = c.CustomerName ?? string.Empty, ["styleNo"] = string.Empty, ["component"] = string.Empty, ["scheduleNo"] = string.Empty,
+                    ["amount"] = 0, ["vat"] = 0, ["receivedQty"] = 0, ["sentQty"] = 0, ["goodQty"] = 0,
+                    ["handledBy"] = !string.IsNullOrWhiteSpace(c.CreatedBy) ? c.CreatedBy : latestLog?.UserName ?? string.Empty, ["lastAction"] = latestLog?.Action ?? "Create"
+                });
+            });
+
+            var allRows = invoiceRows.Concat(reconciliationRows).Concat(customerRows)
+                .OrderByDescending(r => Convert.ToString(r["date"])).ThenBy(r => Convert.ToString(r["workType"])).ToList();
+
+
+            var invoiceValue = invoices.Sum(i => ParseReportMoney(i.TotalAmountIncludingVat));
+            var vatValue = invoices.Sum(i => ParseReportMoney(i.VatAmount));
+            var accountActivities = logs.Count(l => !Same(l.Action, "Login") && !Same(l.Action, "Logout"));
+
+            var employeeRows = logs.Where(l => !string.IsNullOrWhiteSpace(l.UserName) && !Same(l.Action, "Login") && !Same(l.Action, "Logout"))
+                .GroupBy(l => Clean(l.UserName))
+                .Select(g => new EmployeePerformanceDto
+                {
+                    EmployeeName = g.Key, Role = "Accounts", Department = "Accounts", RecordCount = g.Count(), OutputQty = g.Count(),
+                    CompletedQty = g.Count(l => Same(l.Action, "Create") || Same(l.Action, "Update") || Same(l.Action, "Print") || Same(l.Action, "Export")),
+                    PendingQty = 0, QualityQty = g.Count(l => !Same(l.Action, "Delete")), DefectQty = g.Count(l => Same(l.Action, "Delete")),
+                    Score = WeightedScore(Percent(g.Count(l => !Same(l.Action, "Delete")), g.Count()), 100, Percent(g.Count(), Math.Max(1, logs.Count))),
+                    Basis = "Invoice, customer and reconciliation activity recorded for the Accounts role."
+                }).ToList();
+
+            return SectionReport(
+                "Accounts", "Accounts Performance Report",
+                "Tax invoice, customer-registration and reconciliation-report work for the selected period.",
+                new List<MetricCardDto>
+                {
+                    Metric("Tax invoices", invoices.Count, "Invoices created in period"),
+                    Metric("Invoice value (USD)", invoiceValue, "Total amount including VAT"),
+                    Metric("VAT value (USD)", vatValue, "VAT recorded on invoices"),
+                    Metric("Reconciliation reports", reconciliations.Count, "Saved reconciliation reports"),
+                    Metric("Customers registered", customers.Count, "Customers created in period"),
+                    Metric("Account activities", accountActivities, "Recorded non-login account actions")
+                },
+                new List<ReportChartDto>
+                {
+                    LineChart("accounts-trend", "Accounts work trend", "Daily tax invoices, reconciliation reports and customer registrations.", BuildAccountsTrend(invoices, reconciliations, customers, filter.DateFrom, filter.DateTo)),
+                    PieChart("accounts-work-split", "Accounts work split", "Distribution of tax invoice, reconciliation and customer-registration work.", new[] { Point("Tax invoices", invoices.Count), Point("Reconciliation", reconciliations.Count), Point("Customers", customers.Count) }),
+                    BarChart("accounts-customer-value", "Invoice value by customer", "Highest invoice totals by purchaser in USD.", invoices.GroupBy(i => Clean(i.PurchaserName)).Where(g => g.Key.Length > 0).Select(g => Point(g.Key, g.Sum(i => ParseReportMoney(i.TotalAmountIncludingVat)), $"{g.Count()} invoice(s)")).OrderByDescending(p => p.Value).Take(10))
+                },
+                employeeRows,
+                new List<ReportColumnDto>
+                {
+                    Col("date", "Date"), Col("workType", "Work Type"), Col("reference", "Reference"), Col("customer", "Customer"),
+                    Col("styleNo", "Style No"), Col("component", "Component"), Col("scheduleNo", "Schedule"),
+                    Col("amount", "Amount USD", "number"), Col("vat", "VAT USD", "number"), Col("receivedQty", "Received Qty", "number"),
+                    Col("sentQty", "Sent Qty", "number"), Col("goodQty", "Good Qty", "number"), Col("handledBy", "Handled By"), Col("lastAction", "Last Action")
+                },
+                allRows, filter.Page, filter.PageSize,
+                new List<string>
+                {
+                    "Invoice monetary values are reported in USD from the stored invoice totals.",
+                    "Reconciliation rows show received, sent and good quantities.",
+                    "Handled By for reconciliation depends on ActivityLog entries because the saved reconciliation model does not store CreatedBy."
+                });
+        }
+
         private async Task<ReportSnapshot> LoadSnapshot(string from, string to)
         {
             var toEnd = ToEndOfDay(to);
@@ -808,6 +1280,20 @@ namespace CpPrinting.Api.Controllers
                 .Where(d => !string.IsNullOrEmpty(d.Date) && string.Compare(d.Date, from) >= 0 && string.Compare(d.Date, toEnd) <= 0 || !string.IsNullOrEmpty(d.CompletedAt) && string.Compare(d.CompletedAt, from) >= 0 && string.Compare(d.CompletedAt, toEnd) <= 0)
                 .ToListAsync();
 
+            var taxInvoices = await _context.TaxInvoices.AsNoTracking()
+                .Where(i => !string.IsNullOrEmpty(i.InvoiceDate) && string.Compare(i.InvoiceDate, from) >= 0 && string.Compare(i.InvoiceDate, to) <= 0)
+                .ToListAsync();
+
+            var reconciliationReports = await _context.ReconciliationReports.AsNoTracking()
+                .Where(r => !string.IsNullOrEmpty(r.ReportDate) && string.Compare(r.ReportDate, from) >= 0 && string.Compare(r.ReportDate, to) <= 0)
+                .ToListAsync();
+
+            var customerFrom = DateTime.TryParse(from, out var snapshotFrom) ? snapshotFrom.Date : DateTime.MinValue;
+            var customerTo = DateTime.TryParse(to, out var snapshotTo) ? snapshotTo.Date.AddDays(1).AddTicks(-1) : DateTime.MaxValue;
+            var customers = await _context.Customers.AsNoTracking()
+                .Where(c => c.CreatedAt >= customerFrom && c.CreatedAt <= customerTo)
+                .ToListAsync();
+
             var activityLogs = await _context.ActivityLogs.AsNoTracking()
                 .Where(a => !string.IsNullOrEmpty(a.Timestamp) && string.Compare(a.Timestamp, from) >= 0 && string.Compare(a.Timestamp, toEnd) <= 0)
                 .ToListAsync();
@@ -822,6 +1308,9 @@ namespace CpPrinting.Api.Controllers
                 CpiReports = cpiReports,
                 AdviceNotes = adviceNotes,
                 DailyOutputs = dailyOutputs,
+                TaxInvoices = taxInvoices,
+                ReconciliationReports = reconciliationReports,
+                Customers = customers,
                 ActivityLogs = activityLogs,
                 UserSessions = userSessions
             };
@@ -830,6 +1319,31 @@ namespace CpPrinting.Api.Controllers
         private static List<DepartmentSummaryDto> BuildDepartmentCards(ReportSnapshot snapshot)
         {
             var rows = new List<DepartmentSummaryDto>();
+
+            var adminDecisions = snapshot.SampleStyles
+                .Where(s => !string.IsNullOrWhiteSpace(s.AdminActionAt))
+                .ToList();
+            var adminApproved = adminDecisions.Count(s => Same(s.AdminStatus, "Approved"));
+            var adminRejected = adminDecisions.Count(s => Same(s.AdminStatus, "Rejected"));
+            var adminOtherActions = snapshot.ActivityLogs.Count(l =>
+                Same(l.UserRole, "Admin") &&
+                !Same(l.Entity, "Auth") &&
+                !Same(l.Entity, "Approval") &&
+                !Same(l.Action, "Login") &&
+                !Same(l.Action, "Logout"));
+
+            rows.Add(new DepartmentSummaryDto
+            {
+                Section = "Admin",
+                Title = "Approvals and administration",
+                PrimaryMetric = $"{adminDecisions.Count} approval decisions",
+                SecondaryMetric = $"{adminApproved} approved · {adminRejected} rejected · {adminOtherActions} other actions",
+                CompletedLabel = "Decisions / actions",
+                CompletedValue = adminDecisions.Count + adminOtherActions,
+                PendingLabel = "Pending decisions",
+                PendingValue = adminDecisions.Count(s => Same(s.AdminStatus, "Pending")),
+                WorkloadValue = adminDecisions.Count + adminOtherActions
+            });
 
             var styles = snapshot.SampleStyles;
             var stylesApproved = styles.Count(s => Same(s.AdminStatus, "Approved"));
@@ -915,6 +1429,21 @@ namespace CpPrinting.Api.Controllers
                 WorkloadValue = workerOutput
             });
 
+            var accountInvoiceValue = snapshot.TaxInvoices.Sum(i => ParseReportMoney(i.TotalAmountIncludingVat));
+            var accountWorkload = snapshot.TaxInvoices.Count + snapshot.ReconciliationReports.Count + snapshot.Customers.Count;
+            rows.Add(new DepartmentSummaryDto
+            {
+                Section = "Accounts",
+                Title = "Invoices, reconciliation and customers",
+                PrimaryMetric = $"{snapshot.TaxInvoices.Count} invoices · {snapshot.ReconciliationReports.Count} reconciliation",
+                SecondaryMetric = $"USD {Math.Round(accountInvoiceValue, 2):N2} invoice value · {snapshot.Customers.Count} customers registered",
+                CompletedLabel = "Documents handled",
+                CompletedValue = accountWorkload,
+                PendingLabel = "Pending",
+                PendingValue = 0,
+                WorkloadValue = accountWorkload
+            });
+
             var maxWorkload = Math.Max(1, rows.Max(r => r.WorkloadValue));
             foreach (var row in rows)
             {
@@ -928,13 +1457,20 @@ namespace CpPrinting.Api.Controllers
 
         private static List<MetricCardDto> BuildHeadlineCards(ReportSnapshot snapshot)
         {
+            var adminDecisionCount = snapshot.SampleStyles.Count(s => !string.IsNullOrWhiteSpace(s.AdminActionAt));
+            var adminApprovedCount = snapshot.SampleStyles.Count(s => !string.IsNullOrWhiteSpace(s.AdminActionAt) && Same(s.AdminStatus, "Approved"));
+            var adminRejectedCount = snapshot.SampleStyles.Count(s => !string.IsNullOrWhiteSpace(s.AdminActionAt) && Same(s.AdminStatus, "Rejected"));
+
             return new List<MetricCardDto>
             {
+                Metric("Admin decisions", adminDecisionCount, $"{adminApprovedCount} approved · {adminRejectedCount} rejected"),
                 Metric("Styles created", snapshot.SampleStyles.Count, "Development records"),
                 Metric("Store received", snapshot.StoreInRecords.Sum(s => s.InQty), "Pieces received"),
                 Metric("QC checked", snapshot.CpiReports.Sum(c => c.CheckedQty), "Pieces inspected"),
                 Metric("Dispatched", snapshot.AdviceNotes.Sum(a => a.DispatchQty), "Gatepass output"),
                 Metric("Worker output", snapshot.DailyOutputs.Where(d => !d.IsJobCompleted).Sum(StageOutputForPerformance), "Highest stage qty per row"),
+                Metric("Tax invoices", snapshot.TaxInvoices.Count, "Accounts invoices in period"),
+                Metric("Reconciliation", snapshot.ReconciliationReports.Count, "Accounts reports in period"),
                 Metric("Login count", snapshot.UserSessions.Count, "User sessions in period"),
                 Metric("Login hours", Math.Round(snapshot.UserSessions.Sum(SessionLoginSeconds) / 3600.0, 2), "Total logged-in hours"),
                 Metric("Idle hours", Math.Round(snapshot.UserSessions.Sum(s => s.TotalIdleSeconds) / 3600.0, 2), "Total idle hours"),
@@ -945,11 +1481,13 @@ namespace CpPrinting.Api.Controllers
         private static List<EmployeePerformanceDto> BuildEmployeePerformance(ReportSnapshot snapshot)
         {
             var rows = new List<EmployeePerformanceDto>();
+            rows.AddRange(BuildAdminEmployeeRows(snapshot.SampleStyles, snapshot.ActivityLogs));
             rows.AddRange(BuildDevelopmentEmployeeRows(snapshot.SampleStyles));
             rows.AddRange(BuildQcEmployeeRows(snapshot.CpiReports));
             rows.AddRange(BuildGatepassEmployeeRows(snapshot.AdviceNotes));
             rows.AddRange(BuildWorkerEmployeeRows(snapshot.DailyOutputs));
             rows.AddRange(BuildStoreEmployeeRowsFromLogs(snapshot.ActivityLogs, new List<Dictionary<string, object>>()));
+            rows.AddRange(BuildAccountsEmployeeRowsFromLogs(snapshot.ActivityLogs));
 
             ApplySessionStatsToEmployeeRows(rows, snapshot.UserSessions);
 
@@ -988,6 +1526,73 @@ namespace CpPrinting.Api.Controllers
                 .OrderByDescending(r => r.Score)
                 .ThenByDescending(r => r.OutputQty)
                 .ToList();
+        }
+
+
+        private static List<EmployeePerformanceDto> BuildAdminEmployeeRows(
+            List<SampleStyle> styles,
+            List<ActivityLog> logs)
+        {
+            var decisions = styles
+                .Where(s =>
+                    !string.IsNullOrWhiteSpace(s.AdminActionBy) &&
+                    !string.IsNullOrWhiteSpace(s.AdminActionAt))
+                .ToList();
+
+            var adminLogs = logs
+                .Where(l =>
+                    Same(l.UserRole, "Admin") &&
+                    !Same(l.Entity, "Auth") &&
+                    !Same(l.Entity, "Approval") &&
+                    !Same(l.Action, "Login") &&
+                    !Same(l.Action, "Logout") &&
+                    !string.IsNullOrWhiteSpace(l.UserName))
+                .ToList();
+
+            var names = decisions
+                .Select(s => s.AdminActionBy)
+                .Concat(adminLogs.Select(l => l.UserName))
+                .Where(v => !string.IsNullOrWhiteSpace(v))
+                .Select(v => v!.Trim())
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            return names.Select(name =>
+            {
+                var personDecisions = decisions
+                    .Where(s => Same(s.AdminActionBy, name))
+                    .ToList();
+
+                var personLogs = adminLogs
+                    .Where(l => Same(l.UserName, name))
+                    .ToList();
+
+                var total = personDecisions.Count + personLogs.Count;
+                var completed =
+                    personDecisions.Count(s =>
+                        Same(s.AdminStatus, "Approved") ||
+                        Same(s.AdminStatus, "Rejected")) +
+                    personLogs.Count;
+
+                return new EmployeePerformanceDto
+                {
+                    EmployeeName = name,
+                    Role = "Admin",
+                    Department = "Admin",
+                    RecordCount = total,
+                    OutputQty = total,
+                    CompletedQty = completed,
+                    PendingQty = personDecisions.Count(s => Same(s.AdminStatus, "Pending")),
+                    QualityQty = personDecisions.Count(s => Same(s.AdminStatus, "Approved")),
+                    DefectQty = 0,
+                    Score = WeightedScore(
+                        Percent(completed, Math.Max(1, total)),
+                        100,
+                        Percent(total, Math.Max(1, decisions.Count + adminLogs.Count))
+                    ),
+                    Basis = "Admin approval decisions and administrative actions."
+                };
+            }).ToList();
         }
 
         private static List<EmployeePerformanceDto> BuildDevelopmentEmployeeRows(List<SampleStyle> styles)
@@ -1055,6 +1660,24 @@ namespace CpPrinting.Api.Controllers
                 DefectQty = g.Count(l => l.Action == "Delete"),
                 Score = WeightedScore(Percent(g.Count(l => l.Action != "Delete"), g.Count()), 100, Percent(g.Count(), Math.Max(1, relevant.Count))),
                 Basis = "Stores activity log support. Store-In/Production models do not store CreatedBy directly."
+            }).ToList();
+        }
+
+        private static List<EmployeePerformanceDto> BuildAccountsEmployeeRowsFromLogs(List<ActivityLog> logs)
+        {
+            var relevant = logs
+                .Where(l => Same(l.UserRole, "Accounts") || Same(l.Entity, "TaxInvoice") || Same(l.Entity, "Customer") || Same(l.Entity, "ReconciliationReport"))
+                .Where(l => !string.IsNullOrWhiteSpace(l.UserName) && !Same(l.Action, "Login") && !Same(l.Action, "Logout"))
+                .ToList();
+
+            return relevant.GroupBy(l => Clean(l.UserName)).Select(g => new EmployeePerformanceDto
+            {
+                EmployeeName = g.Key, Role = "Accounts", Department = "Accounts",
+                RecordCount = g.Count(), OutputQty = g.Count(),
+                CompletedQty = g.Count(l => Same(l.Action, "Create") || Same(l.Action, "Update") || Same(l.Action, "Print") || Same(l.Action, "Export")),
+                PendingQty = 0, QualityQty = g.Count(l => !Same(l.Action, "Delete")), DefectQty = g.Count(l => Same(l.Action, "Delete")),
+                Score = WeightedScore(Percent(g.Count(l => !Same(l.Action, "Delete")), g.Count()), 100, Percent(g.Count(), Math.Max(1, relevant.Count))),
+                Basis = "Accounts document activity (invoice, customer and reconciliation)."
             }).ToList();
         }
 
@@ -1456,6 +2079,43 @@ namespace CpPrinting.Api.Controllers
             )).ToList();
         }
 
+
+        private static List<ChartPointDto> BuildAdminTrend(
+            List<SampleStyle> styles,
+            List<ActivityLog> logs,
+            string from,
+            string to)
+        {
+            return DateLabels(from, to).Select(date => Point(
+                date,
+                styles.Count(s =>
+                    Same(s.AdminStatus, "Approved") &&
+                    BucketDate(s.AdminActionAt, from, to) == date),
+                styles.Count(s =>
+                    Same(s.AdminStatus, "Rejected") &&
+                    BucketDate(s.AdminActionAt, from, to) == date),
+                logs.Count(l =>
+                    BucketDate(l.Timestamp, from, to) == date),
+                "Approved / Rejected / Other actions"
+            )).ToList();
+        }
+
+        private static List<ChartPointDto> BuildAccountsTrend(
+            List<TaxInvoice> invoices,
+            List<ReconciliationReportRecord> reconciliations,
+            List<Customer> customers,
+            string from,
+            string to)
+        {
+            return DateLabels(from, to).Select(date => Point(
+                date,
+                invoices.Count(i => BucketDate(i.InvoiceDate, from, to) == date),
+                reconciliations.Count(r => BucketDate(r.ReportDate, from, to) == date),
+                customers.Count(c => BucketDate(c.CreatedAt.ToString("yyyy-MM-dd"), from, to) == date),
+                "Invoices / Reconciliation / Customers"
+            )).ToList();
+        }
+
         private static List<ChartPointDto> BuildOverviewTrend(ReportSnapshot snapshot, string from, string to)
         {
             return DateLabels(from, to).Select(date => Point(date,
@@ -1550,6 +2210,12 @@ namespace CpPrinting.Api.Controllers
         private static ChartPointDto Point(string label, double value, double value2, double value3, string detail = "") => new() { Label = label, Value = Math.Round(value, 2), Value2 = Math.Round(value2, 2), Value3 = Math.Round(value3, 2), Detail = detail };
         private static Dictionary<string, object> Row(Dictionary<string, object> values) => values;
 
+        private static double ParseReportMoney(string? value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return 0;
+            return double.TryParse(value.Trim(), NumberStyles.Number, CultureInfo.InvariantCulture, out var parsed) ? parsed : 0;
+        }
+
         private static (string From, string To) ResolveDateRange(string? dateFrom, string? dateTo)
         {
             var today = DateTime.UtcNow.AddHours(5.5).Date;
@@ -1591,16 +2257,32 @@ namespace CpPrinting.Api.Controllers
             return Math.Round(Math.Max(0, Math.Min(100, score)), 2);
         }
 
+
+        private static string FriendlyAdminEntity(string? entity)
+        {
+            var value = Clean(entity);
+            if (Same(value, "User")) return "User Management";
+            if (Same(value, "Colour") || Same(value, "ColourMaster")) return "Colour Master";
+            if (Same(value, "Approval")) return "Approval";
+            if (Same(value, "Customer")) return "Customers";
+            if (Same(value, "TaxInvoice")) return "Tax Invoice";
+            if (Same(value, "ReconciliationReport")) return "Reconciliation";
+            if (string.IsNullOrWhiteSpace(value)) return "Other Admin Action";
+            return value;
+        }
+
         private static string? NormalizeSection(string? section)
         {
             var clean = section?.Trim().ToLowerInvariant() ?? string.Empty;
             return clean switch
             {
+                "admin" or "administration" => "Admin",
                 "development" or "developer" or "dev" => "Development",
                 "stores" or "store" or "inventory" => "Stores",
                 "qc" or "quality" or "cpi" => "QC",
                 "gatepass" or "dispatch" or "advice note" => "Gatepass",
                 "worker" or "workers" => "Worker",
+                "accounts" or "account" or "finance" or "invoice" => "Accounts",
                 _ => null
             };
         }
@@ -1625,13 +2307,15 @@ namespace CpPrinting.Api.Controllers
         {
             return section switch
             {
+                "Admin" => new List<string> { "Admin" },
                 "Development" => new List<string> { "Developer", "Admin" },
                 "Stores" => new List<string> { "Stores", "Admin" },
                 "QC" => new List<string> { "QC", "Admin" },
                 "Gatepass" => new List<string> { "Gatepass", "Admin" },
                 "Worker" => new List<string> { "Worker", "Admin" },
-                "Users" => new List<string> { "SuperAdmin", "Admin", "Developer", "QC", "Gatepass", "Audit", "Stores", "Worker" },
-                _ => new List<string> { "SuperAdmin", "Admin", "Developer", "QC", "Gatepass", "Audit", "Stores", "Worker" }
+                "Accounts" => new List<string> { "Accounts" },
+                "Users" => new List<string> { "SuperAdmin", "Admin", "Developer", "QC", "Gatepass", "Audit", "Stores", "Worker", "Accounts" },
+                _ => new List<string> { "SuperAdmin", "Admin", "Developer", "QC", "Gatepass", "Audit", "Stores", "Worker", "Accounts" }
             };
         }
 
@@ -1639,11 +2323,13 @@ namespace CpPrinting.Api.Controllers
         {
             return section switch
             {
+                "Admin" => new List<string> { "Approved", "Rejected", "Pending", "User Management", "Other Admin Action" },
                 "Development" => new List<string> { "Sample created", "Client approved, not submitted", "Awaiting admin", "Admin approved", "Admin rejected" },
                 "Stores" => new List<string> { "Fully issued", "Partially issued", "Not issued" },
                 "QC" => new List<string> { "Passed", "Failed", "Pending" },
                 "Gatepass" => new List<string> { "Fully dispatched", "Balance pending" },
                 "Worker" => new List<string> { "Fully allocated", "Pending", "Completed" },
+                "Accounts" => new List<string> { "Tax Invoice", "Reconciliation", "Customer" },
                 _ => new List<string>()
             };
         }
@@ -1882,6 +2568,9 @@ namespace CpPrinting.Api.Controllers
         public List<CPIReport> CpiReports { get; set; } = new();
         public List<AdviceNoteRecord> AdviceNotes { get; set; } = new();
         public List<DailyOutputRecord> DailyOutputs { get; set; } = new();
+        public List<TaxInvoice> TaxInvoices { get; set; } = new();
+        public List<ReconciliationReportRecord> ReconciliationReports { get; set; } = new();
+        public List<Customer> Customers { get; set; } = new();
         public List<ActivityLog> ActivityLogs { get; set; } = new();
         public List<UserSession> UserSessions { get; set; } = new();
     }
