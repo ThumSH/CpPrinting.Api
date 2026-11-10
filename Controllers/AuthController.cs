@@ -62,6 +62,12 @@ namespace CpPrinting.Api.Controllers
             public string LogoutReason { get; set; } = "Manual Logout";
         }
 
+        public class SelectOperatorRequest
+        {
+            public string SessionId { get; set; } = string.Empty;
+            public string OperatorId { get; set; } = string.Empty;
+        }
+
         public class SessionEventRequest
         {
             public string SessionId { get; set; } = string.Empty;
@@ -145,6 +151,81 @@ namespace CpPrinting.Api.Controllers
                 idleLogoutGraceSeconds = IdleLogoutGraceSeconds,
                 user = new { user.Id, user.Username, user.Name, user.Role }
             });
+        }
+
+        // Bind an authenticated department session to one active, registered human operator.
+        // The shared account remains the authorization identity; session.UserName
+        // becomes the selected person for attendance. Switching requires a new login.
+        [Authorize]
+        [HttpPost("select-operator")]
+        public async Task<IActionResult> SelectOperator([FromBody] SelectOperatorRequest request)
+        {
+            var userId = CurrentUserId();
+            var userRole = User.FindFirst(ClaimTypes.Role)?.Value ?? string.Empty;
+            var sessionId = ResolveSessionId(request.SessionId);
+            if (string.IsNullOrWhiteSpace(userRole) || string.IsNullOrWhiteSpace(sessionId))
+                return BadRequest(new { message = "A valid account session is required." });
+
+            var session = await _context.UserSessions.FirstOrDefaultAsync(s =>
+                s.Id == sessionId && s.UserId == userId && s.UserRole == userRole);
+            if (session == null)
+                return NotFound(new { message = "Current session was not found." });
+
+            await CloseSessionIfTimedOut(session);
+            if (!session.IsActive)
+                return Conflict(new { message = "Session has ended. Please sign in again." });
+
+            // Do not permit reassignment of the same session to someone else.
+            var selectedBefore = await _context.UserSessionEvents.AnyAsync(e =>
+                e.SessionId == session.Id && e.EventType == "OperatorSelected");
+            if (selectedBefore)
+                return Conflict(new { message = "Employee is already assigned. Sign out before switching employees." });
+
+            var op = await _context.Operators.AsNoTracking().FirstOrDefaultAsync(o =>
+                o.Id == request.OperatorId && o.Role == userRole && o.IsActive);
+            if (op == null)
+                return BadRequest(new { message = "Choose an active employee registered for this department." });
+
+            var operatorName = op.Name?.Trim() ?? string.Empty;
+            if (IsGenericOperatorName(operatorName, userRole))
+                return BadRequest(new { message = "Generic account names are not permitted. Ask Admin to register the employee's full name." });
+
+            // With the existing name-based reports, duplicate active names inside a
+            // department would merge people's work. Fail safely until resolved.
+            var activeNames = await _context.Operators.AsNoTracking()
+                .Where(o => o.Role == userRole && o.IsActive)
+                .Select(o => o.Name)
+                .ToListAsync();
+            if (activeNames.Count(n => string.Equals(n?.Trim(), operatorName, StringComparison.OrdinalIgnoreCase)) > 1)
+                return Conflict(new { message = "Duplicate active employee names exist. Admin must resolve them first." });
+
+            // Pre-selection time does not count as that employee's work time.
+            session.UserName = operatorName;
+            session.LoginAt = NowStamp();
+            session.LastSeenAt = session.LoginAt;
+            session.TotalLoginSeconds = 0;
+            session.TotalActiveSeconds = 0;
+            session.TotalIdleSeconds = 0;
+            _context.UserSessionEvents.Add(CreateSessionEvent(
+                session, "OperatorSelected", 0, $"{userRole} operator selected: {operatorName}"));
+            await _context.SaveChangesAsync();
+
+            return Ok(new { name = operatorName, sessionId = session.Id, role = userRole });
+        }
+
+        private static bool IsGenericOperatorName(string? name, string role)
+        {
+            var value = name?.Trim().ToLowerInvariant() ?? string.Empty;
+            var department = role.Trim().ToLowerInvariant();
+            var singular = department == "stores" ? "store" : department == "developer" ? "development" : department;
+            return value.Length == 0 || new[]
+            {
+                "user", "unknown", "operator", "employee", "staff", "worker person",
+                "store", "stores", "store person", "store account", "stores account",
+                "admin", "superadmin", "super admin", "master administrator",
+                department, singular, department + " person", department + " account",
+                singular + " person", singular + " account"
+            }.Contains(value, StringComparer.OrdinalIgnoreCase);
         }
 
         // ==========================================
@@ -304,6 +385,11 @@ namespace CpPrinting.Api.Controllers
         [HttpPost("register")]
         public async Task<IActionResult> RegisterUser([FromBody] RegisterRequest request)
         {
+            // This endpoint is Admin-only: never permit SuperAdmin creation via it.
+            if (string.Equals(request.Role, "SuperAdmin", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(request.Username?.Trim(), "superadmin", StringComparison.OrdinalIgnoreCase))
+                return Forbid();
+
             if (await _context.Users.AnyAsync(u => u.Username == request.Username))
             {
                 return BadRequest("Username is already taken.");

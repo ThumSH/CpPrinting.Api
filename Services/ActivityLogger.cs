@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using Microsoft.EntityFrameworkCore;
 using CpPrinting.Api.Data;
 using CpPrinting.Api.Models;
 
@@ -15,6 +16,8 @@ namespace CpPrinting.Api.Services
 
         /// <summary>
         /// Log an activity from an HTTP context (extracts user from JWT claims).
+        /// Stores actor identity is resolved from the authenticated session rather
+        /// than trusting a freely editable browser header.
         /// </summary>
         public async Task Log(ClaimsPrincipal user, HttpContext httpContext, string action, string entity, string entityId, string description)
         {
@@ -25,9 +28,23 @@ namespace CpPrinting.Api.Services
             var userRole = user.FindFirst(ClaimTypes.Role)?.Value ?? "unknown";
             var ip = httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
 
-                var operatorName = httpContext.Request.Headers["X-Operator-Name"].FirstOrDefault();
-                if (!string.IsNullOrWhiteSpace(operatorName))
-                 userName = $"{operatorName} ({userName})";
+            // The browser-supplied X-Operator-Name header must never decide
+            // whose activity is credited. Resolve through a verified session.
+            var sessionId = httpContext.Request.Headers["X-Session-Id"].FirstOrDefault();
+            if (!string.IsNullOrWhiteSpace(sessionId))
+            {
+                var session = await _context.UserSessions.AsNoTracking().FirstOrDefaultAsync(s =>
+                    s.Id == sessionId && s.UserId == userId && s.UserRole == userRole && s.IsActive);
+                if (session != null)
+                {
+                    var assigned = await _context.UserSessionEvents.AsNoTracking().AnyAsync(e =>
+                        e.SessionId == sessionId && e.EventType == "OperatorSelected");
+                    if (assigned)
+                        userName = $"{session.UserName} ({userName})";
+                }
+            }
+            // Older clients without a verified session are recorded under the
+            // account (unattributed), not falsely attributed to a person.
 
             var log = new ActivityLog
             {

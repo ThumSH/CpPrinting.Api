@@ -35,7 +35,7 @@ namespace CpPrinting.Api.Controllers
 
             var options = new ReportFilterOptionsDto
             {
-                Sections = new List<string> { "Overview", "Admin", "Development", "Stores", "QC", "Gatepass", "Worker", "Accounts", "Users" },
+                Sections = new List<string> { "Overview", "Admin", "Development", "Stores", "QC", "Gatepass", "Audit", "Worker", "Accounts", "Users" },
                 Roles = RolesForSection(resolvedSection),
                 Statuses = StatusesForSection(resolvedSection),
                 TimeSlots = WorkerTimeSlots()
@@ -91,8 +91,10 @@ namespace CpPrinting.Api.Controllers
                     options.Styles = Distinct(rows.Select(s => s.StyleNo));
                     options.Customers = Distinct(rows.Select(s => s.CustomerName));
                     options.Schedules = Distinct(rows.Select(s => s.ScheduleNo));
-                    options.Employees = Distinct(logs.Where(l => Same(l.UserRole, "Stores") || Same(l.Entity, "StoreIn") || Same(l.Entity, "Production") || Same(l.Entity, "StoreProduction"))
-                        .Select(l => l.UserName));
+                    options.Employees = Distinct(logs
+                        .Where(l => Same(l.UserRole, "Stores") && IsStoresWorkAction(l))
+                        .Select(l => StoresOperatorLabel(l.UserName))
+                        .Where(name => !Same(name, LegacyStoresLabel)));
                     break;
                 }
                 case "QC":
@@ -128,6 +130,17 @@ namespace CpPrinting.Api.Controllers
                     options.Employees = Distinct(rows.SelectMany(d => new[] { d.WorkerName, d.CompletedBy }).Concat(logs.Where(l => Same(l.UserRole, "Worker")).Select(l => l.UserName)));
                     break;
                 }
+                case "Audit":
+                {
+                    options.Styles = new List<string>();
+                    options.Customers = new List<string>();
+                    options.Schedules = new List<string>();
+                    options.Employees = Distinct(logs
+                        .Where(l => Same(l.UserRole, "Audit") && !Same(l.Entity, "Auth"))
+                        .Select(l => DisplayEmployeeName(l.UserName, "Audit")));
+                    break;
+                }
+
                 case "Accounts":
                 {
                     var invoices = await _context.TaxInvoices
@@ -164,6 +177,11 @@ namespace CpPrinting.Api.Controllers
                 }
             }
 
+            // Dropdown values represent people, never generic login-account names.
+            // Legacy rows remain in reports as Unattributed but are not selectable.
+            options.Employees = Distinct(options.Employees
+                .Select(name => DisplayEmployeeName(name, resolvedSection))
+                .Where(name => !name.StartsWith("Unattributed (legacy", StringComparison.OrdinalIgnoreCase)));
             return Ok(options);
         }
 
@@ -242,6 +260,7 @@ namespace CpPrinting.Api.Controllers
                 "Stores"      => await BuildStoresReport(filter),
                 "QC"          => await BuildQcReport(filter),
                 "Gatepass"    => await BuildGatepassReport(filter),
+                "Audit"       => await BuildAuditReport(filter),
                 "Worker"      => await BuildWorkerReport(filter),
                 "Accounts"    => await BuildAccountsReport(filter),
                 _             => null
@@ -250,7 +269,7 @@ namespace CpPrinting.Api.Controllers
             if (report == null)
                 return BadRequest("Unknown report section.");
 
-            await ApplySessionStatsToEmployeeRows(report.EmployeeRows, filter);
+            await ApplySessionStatsToEmployeeRows(report.EmployeeRows, filter, resolvedSection);
             ApplyReportEmployeeFilters(report, filter);
 
             report.GeneratedAt = NowStamp();
@@ -369,11 +388,11 @@ namespace CpPrinting.Api.Controllers
             if (!string.IsNullOrWhiteSpace(filter.Employee))
             {
                 decisionStyles = decisionStyles
-                    .Where(s => Match(filter.Employee, s.AdminActionBy))
+                    .Where(s => MatchEmployee(filter.Employee, s.AdminActionBy, "Admin"))
                     .ToList();
 
                 workLogs = workLogs
-                    .Where(l => Match(filter.Employee, l.UserName))
+                    .Where(l => MatchEmployee(filter.Employee, l.UserName, "Admin"))
                     .ToList();
             }
 
@@ -611,7 +630,7 @@ namespace CpPrinting.Api.Controllers
                 .Where(s => Match(filter.StyleNo, s.StyleNo))
                 .Where(s => Match(filter.Customer, s.Customer))
                 .Where(s => Match(filter.Status, ResolveDevelopmentStatus(s)))
-                .Where(s => string.IsNullOrWhiteSpace(filter.Employee) || DevelopmentPeople(s).Any(p => Match(filter.Employee, p)))
+                .Where(s => string.IsNullOrWhiteSpace(filter.Employee) || DevelopmentPeople(s).Any(p => MatchEmployee(filter.Employee, p, "Development")))
                 .ToList();
 
             var allRows = styles.Select(s =>
@@ -727,6 +746,7 @@ namespace CpPrinting.Api.Controllers
                         ? "Fully issued"
                         : "Partially issued";
                 var actor = LatestActor(logs, s.Id, "StoreIn");
+                var storesActor = StoresOperatorLabel(actor.UserName);
 
                 return Row(new Dictionary<string, object>
                 {
@@ -750,7 +770,7 @@ namespace CpPrinting.Api.Controllers
                     ["cutCount"] = s.Cuts?.Count ?? 0,
                     ["bundleCount"] = s.Cuts?.Sum(c => c.Bundles?.Count ?? 0) ?? 0,
                     ["status"] = status,
-                    ["handledBy"] = actor.UserName,
+                    ["handledBy"] = storesActor,
                     ["lastAction"] = actor.Action
                 });
             })
@@ -758,7 +778,7 @@ namespace CpPrinting.Api.Controllers
             .Where(r => Match(filter.Customer, Convert.ToString(r["customer"])))
             .Where(r => Match(filter.ScheduleNo, Convert.ToString(r["scheduleNo"])))
             .Where(r => Match(filter.Status, Convert.ToString(r["status"])))
-            .Where(r => string.IsNullOrWhiteSpace(filter.Employee) || Match(filter.Employee, Convert.ToString(r["handledBy"])))
+            .Where(r => string.IsNullOrWhiteSpace(filter.Employee) || MatchEmployee(filter.Employee, Convert.ToString(r["handledBy"]), "Stores"))
             .OrderByDescending(r => Convert.ToString(r["cutInDate"]))
             .ToList();
 
@@ -805,7 +825,8 @@ namespace CpPrinting.Api.Controllers
                 new List<string>
                 {
                     "Pending issue means cut quantity that has not yet moved to production.",
-                    "Individual Stores performance uses ActivityLog support because Store-In and Production records do not store CreatedBy directly."
+                    "Individual Stores performance uses ActivityLog support because Store-In and Production records do not store CreatedBy directly.",
+                    "Legacy shared-account activity and time are marked Unattributed; they cannot be assigned to a person without verified evidence."
                 });
         }
 
@@ -822,7 +843,7 @@ namespace CpPrinting.Api.Controllers
                 .Where(c => Match(filter.Customer, c.Customer))
                 .Where(c => Match(filter.ScheduleNo, c.ScheduleNo))
                 .Where(c => Match(filter.Status, c.InspectionStatus))
-                .Where(c => string.IsNullOrWhiteSpace(filter.Employee) || Match(filter.Employee, c.CheckedBy) || Match(filter.Employee, c.CpiAuditor))
+                .Where(c => string.IsNullOrWhiteSpace(filter.Employee) || MatchEmployee(filter.Employee, c.CheckedBy, "QC") || MatchEmployee(filter.Employee, c.CpiAuditor, "QC"))
                 .ToList();
 
             var allRows = reports.Select(c =>
@@ -914,7 +935,7 @@ namespace CpPrinting.Api.Controllers
                 .Where(a => Match(filter.StyleNo, a.StyleNo))
                 .Where(a => Match(filter.Customer, a.CustomerName))
                 .Where(a => Match(filter.ScheduleNo, a.ScheduleNo))
-                .Where(a => string.IsNullOrWhiteSpace(filter.Employee) || Match(filter.Employee, a.PrepByName) || Match(filter.Employee, a.AuthByName) || Match(filter.Employee, a.ReceivedByName))
+                .Where(a => string.IsNullOrWhiteSpace(filter.Employee) || MatchEmployee(filter.Employee, a.PrepByName, "Gatepass") || MatchEmployee(filter.Employee, a.AuthByName, "Gatepass") || MatchEmployee(filter.Employee, a.ReceivedByName, "Gatepass"))
                 .ToList();
 
             var allRows = notes.Select(a =>
@@ -1016,7 +1037,7 @@ namespace CpPrinting.Api.Controllers
                 .Where(d => Match(filter.StyleNo, d.StyleNo))
                 .Where(d => Match(filter.Customer, d.CustomerName))
                 .Where(d => string.IsNullOrWhiteSpace(filter.ScheduleNo) || (scheduleByStoreIn.TryGetValue(d.StoreInRecordId, out var sch) && Match(filter.ScheduleNo, sch)))
-                .Where(d => string.IsNullOrWhiteSpace(filter.Employee) || Match(filter.Employee, d.WorkerName) || Match(filter.Employee, d.CompletedBy))
+                .Where(d => string.IsNullOrWhiteSpace(filter.Employee) || MatchEmployee(filter.Employee, d.WorkerName, "Worker") || MatchEmployee(filter.Employee, d.CompletedBy, "Worker"))
                 .Where(d => string.IsNullOrWhiteSpace(filter.Status) || Match(filter.Status, d.IsJobCompleted ? "Completed" : WorkerPendingStatus(d)))
                 .Where(d => string.IsNullOrWhiteSpace(filter.TimeSlot) || HasTimeSlotWork(d, filter.TimeSlot))
                 .ToList();
@@ -1095,6 +1116,74 @@ namespace CpPrinting.Api.Controllers
                 });
         }
 
+        // Audit work is recorded by the AuditController in ActivityLogs. Audit
+        // sessions are separately attributed through the selected operator.
+        private async Task<SectionReportDto> BuildAuditReport(ReportQueryFilter filter)
+        {
+            var toEnd = ToEndOfDay(filter.DateTo);
+            var logs = await _context.ActivityLogs.AsNoTracking()
+                .Where(l => l.UserRole == "Audit" && !string.IsNullOrEmpty(l.Timestamp) &&
+                    string.Compare(l.Timestamp, filter.DateFrom) >= 0 &&
+                    string.Compare(l.Timestamp, toEnd) <= 0)
+                .ToListAsync();
+
+            var activity = logs.Where(l => !Same(l.Entity, "Auth") &&
+                !Same(l.Action, "Login") && !Same(l.Action, "Logout")).ToList();
+            if (!string.IsNullOrWhiteSpace(filter.Employee))
+                activity = activity.Where(l => Same(
+                    DisplayEmployeeName(l.UserName, "Audit"),
+                    DisplayEmployeeName(filter.Employee, "Audit"))).ToList();
+            if (!string.IsNullOrWhiteSpace(filter.Status))
+                activity = activity.Where(l => Match(filter.Status, l.Action)).ToList();
+
+            var employeeRows = BuildAuditEmployeeRows(activity);
+            var allRows = activity.OrderByDescending(l => l.Timestamp).Select(l => Row(
+                new Dictionary<string, object>
+                {
+                    ["date"] = l.Timestamp ?? string.Empty,
+                    ["employee"] = DisplayEmployeeName(l.UserName, "Audit"),
+                    ["action"] = l.Action ?? string.Empty,
+                    ["entity"] = l.Entity ?? string.Empty,
+                    ["reference"] = l.EntityId ?? string.Empty,
+                    ["description"] = l.Description ?? string.Empty
+                })).ToList();
+
+            return SectionReport("Audit", "Audit Performance Report",
+                "Audit operations logged during the selected date range.",
+                new List<MetricCardDto>
+                {
+                    Metric("Audit activities", activity.Count, "Recorded Audit operations"),
+                    Metric("Created", activity.Count(l => Same(l.Action, "Create")), "Audit records created"),
+                    Metric("Updated", activity.Count(l => Same(l.Action, "Update")), "Audit records updated"),
+                    Metric("Deleted", activity.Count(l => Same(l.Action, "Delete")), "Audit records deleted"),
+                    Metric("Operators", employeeRows.Count, "Operators with recorded Audit work")
+                },
+                new List<ReportChartDto>
+                {
+                    LineChart("audit-trend", "Audit activity trend", "Daily created, updated and deleted records.",
+                        DateLabels(filter.DateFrom, filter.DateTo).Select(date => Point(date,
+                            activity.Count(l => Same(l.Action, "Create") && BucketDate(l.Timestamp, filter.DateFrom, filter.DateTo) == date),
+                            activity.Count(l => Same(l.Action, "Update") && BucketDate(l.Timestamp, filter.DateFrom, filter.DateTo) == date),
+                            activity.Count(l => Same(l.Action, "Delete") && BucketDate(l.Timestamp, filter.DateFrom, filter.DateTo) == date),
+                            "Created / Updated / Deleted")).ToList()),
+                    PieChart("audit-action-split", "Audit action split", "Operations by action type.",
+                        activity.GroupBy(l => Clean(l.Action)).Select(g => Point(g.Key, g.Count())))
+                },
+                employeeRows,
+                new List<ReportColumnDto>
+                {
+                    Col("date", "Date / Time"), Col("employee", "Employee"),
+                    Col("action", "Action"), Col("entity", "Module"),
+                    Col("reference", "Record"), Col("description", "Details")
+                },
+                allRows, filter.Page, filter.PageSize,
+                new List<string>
+                {
+                    "Audit work is sourced from recorded ActivityLog actions, excluding login and logout events.",
+                    "Session time is attributed only to the verified registered employee selected for Audit."
+                });
+        }
+
         private async Task<SectionReportDto> BuildAccountsReport(ReportQueryFilter filter)
         {
             var toEnd = ToEndOfDay(filter.DateTo);
@@ -1125,11 +1214,11 @@ namespace CpPrinting.Api.Controllers
 
             if (!string.IsNullOrWhiteSpace(filter.Employee))
             {
-                invoices = invoices.Where(i => Match(filter.Employee, i.CreatedBy)).ToList();
-                var employeeLogs = logs.Where(l => Match(filter.Employee, l.UserName)).ToList();
+                invoices = invoices.Where(i => MatchEmployee(filter.Employee, i.CreatedBy, "Accounts")).ToList();
+                var employeeLogs = logs.Where(l => MatchEmployee(filter.Employee, l.UserName, "Accounts")).ToList();
                 var loggedEntityIds = employeeLogs.Where(l => !string.IsNullOrWhiteSpace(l.EntityId)).Select(l => l.EntityId).ToHashSet(StringComparer.OrdinalIgnoreCase);
                 reconciliations = reconciliations.Where(r => loggedEntityIds.Contains(r.Id)).ToList();
-                customers = customers.Where(c => Match(filter.Employee, c.CreatedBy) || loggedEntityIds.Contains(c.Id)).ToList();
+                customers = customers.Where(c => MatchEmployee(filter.Employee, c.CreatedBy, "Accounts") || loggedEntityIds.Contains(c.Id)).ToList();
                 logs = employeeLogs;
             }
 
@@ -1395,6 +1484,18 @@ namespace CpPrinting.Api.Controllers
                 WorkloadValue = snapshot.CpiReports.Sum(c => c.CheckedQty)
             });
 
+            var auditActions = snapshot.ActivityLogs.Where(l => Same(l.UserRole, "Audit") &&
+                !Same(l.Entity, "Auth") && !Same(l.Action, "Login") && !Same(l.Action, "Logout")).ToList();
+            rows.Add(new DepartmentSummaryDto
+            {
+                Section = "Audit", Title = "Audit activity",
+                PrimaryMetric = $"{auditActions.Count} recorded actions",
+                SecondaryMetric = $"{auditActions.Count(l => Same(l.Action, "Create"))} created · {auditActions.Count(l => Same(l.Action, "Delete"))} deleted",
+                CompletedLabel = "Audit actions", CompletedValue = auditActions.Count,
+                PendingLabel = "Unreported", PendingValue = 0,
+                WorkloadValue = auditActions.Count
+            });
+
             var gateRows = snapshot.AdviceNotes.SelectMany(a => a.Rows?.Values ?? Enumerable.Empty<AdviceNoteRow>()).ToList();
             var dispatchQty = snapshot.AdviceNotes.Sum(a => a.DispatchQty);
             var gateGood = gateRows.Sum(r => r.GoodQty);
@@ -1485,6 +1586,7 @@ namespace CpPrinting.Api.Controllers
             rows.AddRange(BuildDevelopmentEmployeeRows(snapshot.SampleStyles));
             rows.AddRange(BuildQcEmployeeRows(snapshot.CpiReports));
             rows.AddRange(BuildGatepassEmployeeRows(snapshot.AdviceNotes));
+            rows.AddRange(BuildAuditEmployeeRows(snapshot.ActivityLogs));
             rows.AddRange(BuildWorkerEmployeeRows(snapshot.DailyOutputs));
             rows.AddRange(BuildStoreEmployeeRowsFromLogs(snapshot.ActivityLogs, new List<Dictionary<string, object>>()));
             rows.AddRange(BuildAccountsEmployeeRowsFromLogs(snapshot.ActivityLogs));
@@ -1493,11 +1595,11 @@ namespace CpPrinting.Api.Controllers
 
             return rows
                 .Where(r => !string.IsNullOrWhiteSpace(r.EmployeeName))
-                .GroupBy(r => new { Name = r.EmployeeName.Trim(), Dept = r.Department })
+                .GroupBy(r => new { Name = DisplayEmployeeName(r.EmployeeName, r.Department).ToLowerInvariant(), Dept = AttendanceDepartment(r.Department).ToLowerInvariant() })
                 .Select(g => new EmployeePerformanceDto
                 {
-                    EmployeeName = g.Key.Name,
-                    Department = g.Key.Dept,
+                    EmployeeName = g.First().EmployeeName,
+                    Department = g.First().Department,
                     Role = string.Join(", ", g.Select(x => x.Role).Where(x => !string.IsNullOrWhiteSpace(x)).Distinct()),
                     RecordCount = g.Sum(x => x.RecordCount),
                     OutputQty = g.Sum(x => x.OutputQty),
@@ -1640,27 +1742,54 @@ namespace CpPrinting.Api.Controllers
             return rows;
         }
 
+        private const string LegacyStoresLabel = "Unattributed (legacy Stores)";
+
+        // The activity logger retains the shared account in parentheses:
+        // "Sithum (store)" -> "Sithum". Generic legacy actors remain visible
+        // as UNATTRIBUTED work, not incorrectly presented as real employees.
+        private static string StoresOperatorLabel(string? raw)
+        {
+            var name = Clean(raw);
+            var index = name.IndexOf(" (", StringComparison.Ordinal);
+            if (index > 0) name = name[..index].Trim();
+            var generic = new[] { "store", "stores", "store person", "store account", "stores account", "unknown", "" };
+            return generic.Any(g => Same(g, name)) ? LegacyStoresLabel : name;
+        }
+
+        private static bool IsStoresWorkAction(ActivityLog log) =>
+            !Same(log.Entity, "Auth") &&
+            !Same(log.Action, "Login") &&
+            !Same(log.Action, "Logout");
+
         private static List<EmployeePerformanceDto> BuildStoreEmployeeRowsFromLogs(List<ActivityLog> logs, List<Dictionary<string, object>> storeRows)
         {
             var relevant = logs
-                .Where(l => Same(l.UserRole, "Stores") || Same(l.Entity, "StoreIn") || Same(l.Entity, "Production") || Same(l.Entity, "StoreProduction"))
-                .Where(l => !string.IsNullOrWhiteSpace(l.UserName))
+                .Where(l => Same(l.UserRole, "Stores"))
+                .Where(IsStoresWorkAction)
                 .ToList();
 
-            return relevant.GroupBy(l => Clean(l.UserName)).Select(g => new EmployeePerformanceDto
-            {
-                EmployeeName = g.Key,
-                Role = "Stores",
-                Department = "Stores",
-                RecordCount = g.Count(),
-                OutputQty = g.Count(),
-                CompletedQty = g.Count(l => l.Action == "Create" || l.Action == "Update"),
-                PendingQty = 0,
-                QualityQty = g.Count(l => l.Action != "Delete"),
-                DefectQty = g.Count(l => l.Action == "Delete"),
-                Score = WeightedScore(Percent(g.Count(l => l.Action != "Delete"), g.Count()), 100, Percent(g.Count(), Math.Max(1, relevant.Count))),
-                Basis = "Stores activity log support. Store-In/Production models do not store CreatedBy directly."
-            }).ToList();
+            return relevant
+                .GroupBy(l => StoresOperatorLabel(l.UserName), StringComparer.OrdinalIgnoreCase)
+                .Select(g => new EmployeePerformanceDto
+                {
+                    EmployeeName = g.Key,
+                    Role = "Stores",
+                    Department = "Stores",
+                    RecordCount = g.Count(),
+                    OutputQty = g.Count(),
+                    CompletedQty = g.Count(l => l.Action == "Create" || l.Action == "Update"),
+                    PendingQty = 0,
+                    QualityQty = g.Count(l => l.Action != "Delete"),
+                    DefectQty = g.Count(l => l.Action == "Delete"),
+                    Score = g.Key == LegacyStoresLabel ? 0 : WeightedScore(
+                        Percent(g.Count(l => l.Action != "Delete"), g.Count()),
+                        100,
+                        Percent(g.Count(), Math.Max(1, relevant.Count))),
+                    Basis = g.Key == LegacyStoresLabel
+                        ? "Historical activity under the shared Stores account; actual employee unknown. Excluded from individual performance scoring."
+                        : "Stores activity by selected operator. Store-In/Production models do not store CreatedBy directly."
+                })
+                .ToList();
         }
 
         private static List<EmployeePerformanceDto> BuildAccountsEmployeeRowsFromLogs(List<ActivityLog> logs)
@@ -1761,6 +1890,26 @@ namespace CpPrinting.Api.Controllers
                 });
         }
 
+        private static List<EmployeePerformanceDto> BuildAuditEmployeeRows(List<ActivityLog> logs)
+        {
+            var work = logs.Where(l => Same(l.UserRole, "Audit") &&
+                !Same(l.Entity, "Auth") && !Same(l.Action, "Login") &&
+                !Same(l.Action, "Logout")).ToList();
+            return work
+                .GroupBy(l => DisplayEmployeeName(l.UserName, "Audit"), StringComparer.OrdinalIgnoreCase)
+                .Select(g => new EmployeePerformanceDto
+                {
+                    EmployeeName = g.Key, Role = "Audit", Department = "Audit",
+                    RecordCount = g.Count(), OutputQty = g.Count(),
+                    CompletedQty = g.Count(l => Same(l.Action, "Create") || Same(l.Action, "Update")),
+                    PendingQty = 0, QualityQty = 0, DefectQty = 0,
+                    Score = g.Key.StartsWith("Unattributed", StringComparison.OrdinalIgnoreCase) ? 0 :
+                        WeightedScore(Percent(g.Count(l => !Same(l.Action, "Delete")), g.Count()),
+                            100, Percent(g.Count(), Math.Max(1, work.Count))),
+                    Basis = "Audit work actions recorded by activity logging."
+                }).ToList();
+        }
+
         private static List<EmployeePerformanceDto> BuildWorkerEmployeeRows(List<DailyOutputRecord> records)
         {
             var normal = records.Where(r => !r.IsJobCompleted).ToList();
@@ -1814,51 +1963,135 @@ namespace CpPrinting.Api.Controllers
             return await query.ToListAsync();
         }
 
-        private async Task ApplySessionStatsToEmployeeRows(List<EmployeePerformanceDto> rows, ReportQueryFilter filter)
+        // A shared login belongs to a department; attendance must not be shared
+        // with another department merely because someone has the same first name.
+        private async Task ApplySessionStatsToEmployeeRows(
+            List<EmployeePerformanceDto> rows, ReportQueryFilter filter, string section)
         {
-            var sessions = await LoadUserSessions(filter.DateFrom, filter.DateTo, filter.Role);
+            var departmentRole = Same(section, "Development") ? "Developer" : section;
+            var sessions = await LoadUserSessions(filter.DateFrom, filter.DateTo, departmentRole);
             ApplySessionStatsToEmployeeRows(rows, sessions);
+        }
+
+        private static string AttendanceDepartment(string? role)
+            => Same(role, "Developer") ? "Development" : Clean(role);
+
+        private static string LegacyEmployeeLabel(string? department)
+            => $"Unattributed (legacy {AttendanceDepartment(department)})";
+
+        private static bool IsGenericEmployeeName(string? raw, string? department)
+        {
+            var name = NormalizePersonKey(raw);
+            var dept = AttendanceDepartment(department).ToLowerInvariant();
+            var singular = dept == "stores" ? "store" : dept == "development" ? "developer" : dept;
+            return name.Length == 0 || new[] {
+                "user", "unknown", "operator", "employee", "staff",
+                "store", "stores", "store person", "store account", "stores account",
+                "admin", "superadmin", "super admin", "master administrator",
+                dept, singular, dept + " person", dept + " account",
+                singular + " person", singular + " account"
+            }.Contains(name, StringComparer.OrdinalIgnoreCase);
+        }
+
+        private static string DisplayEmployeeName(string? raw, string? department)
+        {
+            var value = Clean(raw);
+            if (value.StartsWith("Unattributed (legacy", StringComparison.OrdinalIgnoreCase))
+                return LegacyEmployeeLabel(department);
+            var index = value.IndexOf(" (", StringComparison.Ordinal);
+            if (index > 0) value = value[..index].Trim();
+            return IsGenericEmployeeName(value, department)
+                ? LegacyEmployeeLabel(department)
+                : value;
+        }
+
+        private static string EmployeeAttendanceKey(string? department, string? name)
+        {
+            var dept = AttendanceDepartment(department).ToLowerInvariant();
+            var display = DisplayEmployeeName(name, department);
+            return dept + "::" + display.ToLowerInvariant();
         }
 
         private static void ApplySessionStatsToEmployeeRows(List<EmployeePerformanceDto> rows, List<UserSession> sessions)
         {
-            if (rows.Count == 0) return;
+            // Preserve existing work records while normalizing display names.
+            foreach (var row in rows)
+                row.EmployeeName = DisplayEmployeeName(row.EmployeeName, row.Department);
 
             var grouped = sessions
-                .Where(s => !string.IsNullOrWhiteSpace(s.UserName))
-                .GroupBy(s => NormalizePersonKey(s.UserName))
+                .Where(s => !string.IsNullOrWhiteSpace(s.UserRole) && !string.IsNullOrWhiteSpace(s.UserName))
+                .GroupBy(s => EmployeeAttendanceKey(s.UserRole, s.UserName))
                 .ToDictionary(g => g.Key, g => BuildSessionStats(g.ToList()));
 
+            var matched = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var row in rows)
             {
-                var key = NormalizePersonKey(row.EmployeeName);
+                var key = EmployeeAttendanceKey(row.Department, row.EmployeeName);
                 if (!grouped.TryGetValue(key, out var stats)) continue;
+                matched.Add(key);
+                ApplySessionStats(row, stats);
+            }
 
-                row.LoginCount = stats.LoginCount;
-                row.SystemLoginTime = stats.SystemLoginTime;
-                row.IdleTime = stats.IdleTime;
-                row.UserLogoutCount = stats.UserLogoutCount;
-                row.UserLogoutTime = stats.UserLogoutTime;
-                row.SystemLogoutCount = stats.SystemLogoutCount;
-                row.SystemLogoutTime = stats.SystemLogoutTime;
-                row.TotalLoginSeconds = stats.TotalLoginSeconds;
-                row.TotalIdleSeconds = stats.TotalIdleSeconds;
-                row.TotalActiveSeconds = stats.TotalActiveSeconds;
-                row.TotalLoginTime = stats.TotalLoginTime;
-                row.TotalIdleTime = stats.TotalIdleTime;
-                row.TotalActiveTime = stats.TotalActiveTime;
-                row.AttendanceScore = stats.AttendanceScore;
-                row.CurrentStatus = stats.CurrentStatus;
-
-                if (stats.LoginCount > 0)
+            // A real employee may have a verified session but no saved work in
+            // this period. Include their hours without inventing output figures.
+            // Historical generic account sessions are visibly UNATTRIBUTED.
+            foreach (var group in sessions
+                .Where(s => !string.IsNullOrWhiteSpace(s.UserRole) && !string.IsNullOrWhiteSpace(s.UserName))
+                .GroupBy(s => EmployeeAttendanceKey(s.UserRole, s.UserName)))
+            {
+                if (matched.Contains(group.Key)) continue;
+                var sample = group.First();
+                var department = AttendanceDepartment(sample.UserRole);
+                var name = DisplayEmployeeName(sample.UserName, department);
+                var legacy = name.StartsWith("Unattributed (legacy", StringComparison.OrdinalIgnoreCase);
+                var row = new EmployeePerformanceDto
                 {
-                    // Keep the work score as the main score, but let attendance slightly affect it.
-                    // 85% work output/quality + 15% attendance discipline.
-                    row.Score = Math.Round(Math.Max(0, Math.Min(100, (row.Score * 0.85) + (stats.AttendanceScore * 0.15))), 2);
-                    row.Basis = string.IsNullOrWhiteSpace(row.Basis)
-                        ? "Includes session attendance support"
-                        : row.Basis + " | Session attendance included";
-                }
+                    EmployeeName = name,
+                    Department = department,
+                    Role = sample.UserRole,
+                    RecordCount = 0,
+                    OutputQty = 0,
+                    CompletedQty = 0,
+                    PendingQty = 0,
+                    QualityQty = 0,
+                    DefectQty = 0,
+                    Score = 0,
+                    Basis = legacy
+                        ? "Historical shared-account attendance. Actual person cannot be verified."
+                        : "Attendance recorded; no matching work output in this period."
+                };
+                ApplySessionStats(row, grouped[group.Key]);
+                rows.Add(row);
+            }
+        }
+
+        private static void ApplySessionStats(EmployeePerformanceDto row, SessionStats stats)
+        {
+            row.LoginCount = stats.LoginCount;
+            row.SystemLoginTime = stats.SystemLoginTime;
+            row.IdleTime = stats.IdleTime;
+            row.UserLogoutCount = stats.UserLogoutCount;
+            row.UserLogoutTime = stats.UserLogoutTime;
+            row.SystemLogoutCount = stats.SystemLogoutCount;
+            row.SystemLogoutTime = stats.SystemLogoutTime;
+            row.TotalLoginSeconds = stats.TotalLoginSeconds;
+            row.TotalIdleSeconds = stats.TotalIdleSeconds;
+            row.TotalActiveSeconds = stats.TotalActiveSeconds;
+            row.TotalLoginTime = stats.TotalLoginTime;
+            row.TotalIdleTime = stats.TotalIdleTime;
+            row.TotalActiveTime = stats.TotalActiveTime;
+            row.AttendanceScore = stats.AttendanceScore;
+            row.CurrentStatus = stats.CurrentStatus;
+
+            var legacy = row.EmployeeName.StartsWith("Unattributed (legacy", StringComparison.OrdinalIgnoreCase);
+            if (stats.LoginCount > 0 && !legacy && row.RecordCount > 0)
+            {
+                // Preserve the existing formula; only apply verified, same-role attendance.
+                row.Score = Math.Round(Math.Max(0, Math.Min(100,
+                    (row.Score * 0.85) + (stats.AttendanceScore * 0.15))), 2);
+                row.Basis = string.IsNullOrWhiteSpace(row.Basis)
+                    ? "Includes session attendance support"
+                    : row.Basis + " | Session attendance included";
             }
         }
 
@@ -1982,7 +2215,8 @@ namespace CpPrinting.Api.Controllers
             if (!string.IsNullOrWhiteSpace(filter.Employee))
             {
                 report.EmployeeRows = report.EmployeeRows
-                    .Where(e => Match(filter.Employee, e.EmployeeName))
+                    .Where(e => Match(filter.Employee, e.EmployeeName) ||
+                        Same(DisplayEmployeeName(filter.Employee, e.Department), e.EmployeeName))
                     .ToList();
             }
 
@@ -2243,6 +2477,13 @@ namespace CpPrinting.Api.Controllers
             if (!DateTime.TryParse(from, out var start) || !DateTime.TryParse(to, out var end)) return false;
             return (end.Date - start.Date).Days > 62;
         }
+        private static bool MatchEmployee(string? filter, string? value, string department)
+        {
+            return string.IsNullOrWhiteSpace(filter) || Same(
+                DisplayEmployeeName(filter, department),
+                DisplayEmployeeName(value, department));
+        }
+
         private static bool Match(string? filter, string? value) => string.IsNullOrWhiteSpace(filter) || Same(filter, value ?? string.Empty);
 
         private static double Percent(double value, double total)
@@ -2281,6 +2522,7 @@ namespace CpPrinting.Api.Controllers
                 "stores" or "store" or "inventory" => "Stores",
                 "qc" or "quality" or "cpi" => "QC",
                 "gatepass" or "dispatch" or "advice note" => "Gatepass",
+                "audit" or "auditor" => "Audit",
                 "worker" or "workers" => "Worker",
                 "accounts" or "account" or "finance" or "invoice" => "Accounts",
                 _ => null
@@ -2313,6 +2555,7 @@ namespace CpPrinting.Api.Controllers
                 "QC" => new List<string> { "QC", "Admin" },
                 "Gatepass" => new List<string> { "Gatepass", "Admin" },
                 "Worker" => new List<string> { "Worker", "Admin" },
+                "Audit" => new List<string> { "Audit" },
                 "Accounts" => new List<string> { "Accounts" },
                 "Users" => new List<string> { "SuperAdmin", "Admin", "Developer", "QC", "Gatepass", "Audit", "Stores", "Worker", "Accounts" },
                 _ => new List<string> { "SuperAdmin", "Admin", "Developer", "QC", "Gatepass", "Audit", "Stores", "Worker", "Accounts" }
@@ -2329,6 +2572,7 @@ namespace CpPrinting.Api.Controllers
                 "QC" => new List<string> { "Passed", "Failed", "Pending" },
                 "Gatepass" => new List<string> { "Fully dispatched", "Balance pending" },
                 "Worker" => new List<string> { "Fully allocated", "Pending", "Completed" },
+                "Audit" => new List<string> { "Create", "Update", "Delete", "Print", "Export" },
                 "Accounts" => new List<string> { "Tax Invoice", "Reconciliation", "Customer" },
                 _ => new List<string>()
             };

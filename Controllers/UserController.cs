@@ -15,6 +15,7 @@ namespace CpPrinting.Api.Controllers
     {
         private readonly AppDbContext _context;
         private readonly ActivityLogger _logger;
+        private bool IsSuperAdmin => User.IsInRole("SuperAdmin");
 
         private static readonly string[] AllowedRoles =
         {
@@ -30,7 +31,11 @@ namespace CpPrinting.Api.Controllers
         [HttpGet]
         public async Task<ActionResult<IEnumerable<UserResponseDto>>> GetUsers()
         {
-            var users = await _context.Users
+            var query = _context.Users.AsNoTracking();
+            if (!IsSuperAdmin)
+                query = query.Where(u => u.Role != "SuperAdmin");
+
+            var users = await query
                 .OrderBy(u => u.Name)
                 .Select(u => new UserResponseDto
                 {
@@ -49,7 +54,7 @@ namespace CpPrinting.Api.Controllers
         {
             var user = await _context.Users.FindAsync(id);
 
-            if (user == null)
+            if (user == null || (user.Role == "SuperAdmin" && !IsSuperAdmin))
                 return NotFound("User not found.");
 
             return Ok(new UserResponseDto
@@ -78,6 +83,13 @@ namespace CpPrinting.Api.Controllers
 
             if (!AllowedRoles.Contains(dto.Role))
                 return BadRequest("Invalid role.");
+
+            // Privileged account/role can only be created by an existing SuperAdmin.
+            if (dto.Role == "SuperAdmin" && !IsSuperAdmin)
+                return Forbid();
+            if (dto.Username.Trim().Equals("superadmin", StringComparison.OrdinalIgnoreCase)
+                && dto.Role != "SuperAdmin")
+                return BadRequest("The superadmin username is reserved.");
 
             var usernameExists = await _context.Users.AnyAsync(u => u.Username == dto.Username);
             if (usernameExists)
@@ -127,13 +139,23 @@ namespace CpPrinting.Api.Controllers
             if (user == null)
                 return NotFound("User not found.");
 
+            // Admin may not promote any user or modify an existing SuperAdmin.
+            if (!IsSuperAdmin && (user.Role == "SuperAdmin" || dto.Role == "SuperAdmin"))
+                return Forbid();
+            if (dto.Username.Trim().Equals("superadmin", StringComparison.OrdinalIgnoreCase)
+                && dto.Role != "SuperAdmin")
+                return BadRequest("The superadmin username is reserved.");
+            if (user.Role == "SuperAdmin" && user.Username.Equals("superadmin", StringComparison.OrdinalIgnoreCase)
+                && !dto.Username.Trim().Equals("superadmin", StringComparison.OrdinalIgnoreCase))
+                return BadRequest("The protected superadmin username cannot be renamed.");
+
             var usernameTaken = await _context.Users.AnyAsync(u => u.Username == dto.Username && u.Id != id);
             if (usernameTaken)
                 return BadRequest("Username already exists.");
 
             var currentUsername = User.Identity?.Name;
 
-            if (user.Username == currentUsername && dto.Role != "Admin")
+            if (user.Username == currentUsername && dto.Role != user.Role)
             {
                 return BadRequest("You cannot remove your own Admin role.");
             }
@@ -169,6 +191,10 @@ namespace CpPrinting.Api.Controllers
             if (user == null)
                 return NotFound("User not found.");
 
+            // Never allow an ordinary Admin to reset a privileged password.
+            if (user.Role == "SuperAdmin" && !IsSuperAdmin)
+                return Forbid();
+
             user.PasswordHash = BCrypt.Net.BCrypt.HashPassword(dto.NewPassword);
             await _context.SaveChangesAsync();
 
@@ -185,6 +211,9 @@ namespace CpPrinting.Api.Controllers
 
             if (user == null)
                 return NotFound("User not found.");
+
+            if (user.Role == "SuperAdmin" && !IsSuperAdmin)
+                return Forbid();
 
             var currentUsername = User.Identity?.Name;
 
