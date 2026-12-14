@@ -40,6 +40,8 @@ namespace CpPrinting.Api.Data
         public DbSet<InvoiceSecuritySetting> InvoiceSecuritySettings { get; set; }
 
         public DbSet<Customer> Customers { get; set; }
+        public DbSet<InvoiceSettlementReceipt> InvoiceSettlementReceipts { get; set; }
+        public DbSet<InvoiceSettlementItem> InvoiceSettlementItems { get; set; }
 
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
@@ -201,6 +203,52 @@ namespace CpPrinting.Api.Data
             // Used for customer and purchaser lookups.
             modelBuilder.Entity<Customer>()
                 .HasIndex(customer => customer.TinNumber);
+
+            
+modelBuilder.Entity<InvoiceSettlementReceipt>(entity =>
+{
+    entity.HasKey(r => r.Id);
+
+    entity.HasOne(r => r.Customer)
+        .WithMany()
+        .HasForeignKey(r => r.CustomerId)
+        .OnDelete(DeleteBehavior.Restrict);
+
+    entity.HasMany(r => r.Items)
+        .WithOne(i => i.Receipt)
+        .HasForeignKey(i => i.ReceiptId)
+        .OnDelete(DeleteBehavior.Cascade);
+
+    entity.HasIndex(r => new
+    {
+        r.CustomerId,
+        r.PaymentDate
+    });
+
+    entity.Property(r => r.Currency)
+        .HasMaxLength(3);
+
+    entity.Property(r => r.PaymentMethod)
+        .HasMaxLength(30);
+});
+
+modelBuilder.Entity<InvoiceSettlementItem>(entity =>
+{
+    entity.HasKey(i => i.Id);
+
+    entity.HasOne(i => i.TaxInvoice)
+        .WithMany()
+        .HasForeignKey(i => i.TaxInvoiceId)
+        .OnDelete(DeleteBehavior.Restrict);
+
+    // Prevent settling the same invoice twice.
+    entity.HasIndex(i => i.TaxInvoiceId)
+        .IsUnique();
+
+    entity.Property(i => i.AmountPaid)
+        .HasColumnType("decimal(18,2)");
+});
+
         }
     }
 }

@@ -17,7 +17,7 @@ namespace CpPrinting.Api.Migrations
         {
 #pragma warning disable 612, 618
             modelBuilder
-                .HasAnnotation("ProductVersion", "9.0.18")
+                .HasAnnotation("ProductVersion", "9.0.20")
                 .HasAnnotation("Relational:MaxIdentifierLength", 128);
 
             SqlServerModelBuilderExtensions.UseIdentityColumns(modelBuilder);
@@ -807,6 +807,84 @@ namespace CpPrinting.Api.Migrations
                     b.HasKey("Id");
 
                     b.ToTable("InvoiceSecuritySettings");
+                });
+
+            modelBuilder.Entity("CpPrinting.Api.Models.InvoiceSettlementItem", b =>
+                {
+                    b.Property<string>("Id")
+                        .HasColumnType("nvarchar(450)");
+
+                    b.Property<decimal>("AmountPaid")
+                        .HasColumnType("decimal(18,2)");
+
+                    b.Property<string>("InvoiceNumber")
+                        .IsRequired()
+                        .HasColumnType("nvarchar(max)");
+
+                    b.Property<string>("ReceiptId")
+                        .IsRequired()
+                        .HasColumnType("nvarchar(450)");
+
+                    b.Property<string>("TaxInvoiceId")
+                        .IsRequired()
+                        .HasColumnType("nvarchar(450)");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ReceiptId");
+
+                    b.HasIndex("TaxInvoiceId")
+                        .IsUnique();
+
+                    b.ToTable("InvoiceSettlementItems");
+                });
+
+            modelBuilder.Entity("CpPrinting.Api.Models.InvoiceSettlementReceipt", b =>
+                {
+                    b.Property<string>("Id")
+                        .HasColumnType("nvarchar(450)");
+
+                    b.Property<string>("Currency")
+                        .IsRequired()
+                        .HasMaxLength(3)
+                        .HasColumnType("nvarchar(3)");
+
+                    b.Property<string>("CustomerId")
+                        .IsRequired()
+                        .HasColumnType("nvarchar(450)");
+
+                    b.Property<string>("OperatorName")
+                        .IsRequired()
+                        .HasColumnType("nvarchar(max)");
+
+                    b.Property<DateOnly>("PaymentDate")
+                        .HasColumnType("date");
+
+                    b.Property<string>("PaymentMethod")
+                        .IsRequired()
+                        .HasMaxLength(30)
+                        .HasColumnType("nvarchar(30)");
+
+                    b.Property<string>("ReceiptNumber")
+                        .IsRequired()
+                        .HasColumnType("nvarchar(max)");
+
+                    b.Property<DateTime>("RecordedAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("RecordedBy")
+                        .IsRequired()
+                        .HasColumnType("nvarchar(max)");
+
+                    b.Property<string>("Reference")
+                        .IsRequired()
+                        .HasColumnType("nvarchar(max)");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("CustomerId", "PaymentDate");
+
+                    b.ToTable("InvoiceSettlementReceipts");
                 });
 
             modelBuilder.Entity("CpPrinting.Api.Models.Operator", b =>
@@ -1607,6 +1685,36 @@ namespace CpPrinting.Api.Migrations
                     b.Navigation("StoreInRecord");
                 });
 
+            modelBuilder.Entity("CpPrinting.Api.Models.InvoiceSettlementItem", b =>
+                {
+                    b.HasOne("CpPrinting.Api.Models.InvoiceSettlementReceipt", "Receipt")
+                        .WithMany("Items")
+                        .HasForeignKey("ReceiptId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.HasOne("CpPrinting.Api.Models.TaxInvoice", "TaxInvoice")
+                        .WithMany()
+                        .HasForeignKey("TaxInvoiceId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.Navigation("Receipt");
+
+                    b.Navigation("TaxInvoice");
+                });
+
+            modelBuilder.Entity("CpPrinting.Api.Models.InvoiceSettlementReceipt", b =>
+                {
+                    b.HasOne("CpPrinting.Api.Models.Customer", "Customer")
+                        .WithMany()
+                        .HasForeignKey("CustomerId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.Navigation("Customer");
+                });
+
             modelBuilder.Entity("CpPrinting.Api.Models.TaxInvoiceItem", b =>
                 {
                     b.HasOne("CpPrinting.Api.Models.TaxInvoice", "TaxInvoice")
@@ -1621,6 +1729,11 @@ namespace CpPrinting.Api.Migrations
             modelBuilder.Entity("CpPrinting.Api.Models.CutRecord", b =>
                 {
                     b.Navigation("Bundles");
+                });
+
+            modelBuilder.Entity("CpPrinting.Api.Models.InvoiceSettlementReceipt", b =>
+                {
+                    b.Navigation("Items");
                 });
 
             modelBuilder.Entity("CpPrinting.Api.Models.StoreInRecord", b =>
