@@ -331,6 +331,14 @@ namespace CpPrinting.Api.Controllers
             if (invoice == null)
                 return NotFound("Tax invoice was not found.");
 
+            if (await _context.InvoiceSettlementItems
+                .AnyAsync(x => x.TaxInvoiceId == id))
+            {
+                return Conflict(
+                    "Settled invoices cannot be edited."
+                );
+            }
+
             var invoiceNumber = request.InvoiceNumber.Trim();
 
             var duplicate = await _context.TaxInvoices
@@ -399,6 +407,14 @@ namespace CpPrinting.Api.Controllers
 
             if (invoice == null)
                 return NotFound("Tax invoice was not found.");
+
+            if (await _context.InvoiceSettlementItems
+                .AnyAsync(x => x.TaxInvoiceId == id))
+            {
+                return Conflict(
+                    "Settled invoices cannot be deleted."
+                );
+            }
 
             var invoiceNumber = invoice.InvoiceNumber;
 
