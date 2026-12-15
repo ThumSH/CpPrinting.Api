@@ -138,8 +138,8 @@ namespace CpPrinting.Api.Controllers
                 return BadRequest("Payment method must be Cash, Cheque, Credit Card, or Bank.");
 
             var currency = request.Currency?.Trim().ToUpperInvariant() ?? string.Empty;
-            if (currency != "USD" && currency != "LKR")
-                return BadRequest("Choose USD or LKR as the settlement currency.");
+            if (currency != "USD")
+                return BadRequest("Invoice settlements must be in USD. LKR is a reference conversion only.");
 
             var ids = request.InvoiceIds ?? new List<string>();
             if (ids.Count == 0 || ids.Count > 100 || ids.Any(string.IsNullOrWhiteSpace)
@@ -177,7 +177,7 @@ namespace CpPrinting.Api.Controllers
                     if (!TryReadAmount(invoice, out var invoiceCurrency, out var amount))
                         return Conflict($"Invoice {invoice.InvoiceNumber} has an invalid total.");
                     if (invoiceCurrency != currency)
-                        return BadRequest($"Invoice {invoice.InvoiceNumber} is in {invoiceCurrency}. Use a separate receipt for each currency.");
+                        return BadRequest($"Invoice {invoice.InvoiceNumber} must be settled in USD.");
                     if (amount <= 0m)
                         return BadRequest($"Invoice {invoice.InvoiceNumber} has no positive amount due.");
 
@@ -262,15 +262,14 @@ namespace CpPrinting.Api.Controllers
                 StringComparison.OrdinalIgnoreCase);
         }
 
-        // LKR is the settlement currency for invoices with a manually stored LKR total.
-        // Otherwise the original USD total is used. NEVER add USD and LKR together.
+        // Only the original USD amount is payable. LKR amounts are reference
+        // conversions on the tax invoice and must never be used for settlement.
+        // Do not fall back to LKR when the USD amount is missing or invalid.
         private static bool TryReadAmount(TaxInvoice invoice,
             out string currency, out decimal amount)
         {
-            var lkr = invoice.TotalAmountIncludingVatLkr?.Trim() ?? "";
-            currency = lkr.Length > 0 ? "LKR" : "USD";
-            var raw = currency == "LKR"
-                ? lkr : invoice.TotalAmountIncludingVat?.Trim() ?? "";
+            currency = "USD";
+            var raw = invoice.TotalAmountIncludingVat?.Trim() ?? string.Empty;
             var valid = decimal.TryParse(raw, NumberStyles.Number,
                 CultureInfo.InvariantCulture, out amount);
             if (valid)
